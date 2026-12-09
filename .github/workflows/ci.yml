@@ -1,13 +1,11 @@
 name: CI
 
 on:
-  pull_request:
-    branches: [master, development]
   push:
-    branches: [master]
+  pull_request:
 
 jobs:
-  check:
+  ci:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,8 +18,11 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      # No linter or test suite is configured yet for this project.
-      # This is a syntax-check placeholder; replace with real lint/test
-      # commands once they exist.
+      # No linter or test suite is configured for this project: syntax check only.
       - name: Syntax check
         run: python -m py_compile server.py
+
+      - name: Import check
+        env:
+          META_ACCESS_TOKEN: ci-dummy-token
+        run: python -c "import server"

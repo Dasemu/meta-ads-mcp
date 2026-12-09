@@ -10,8 +10,8 @@ streamable-http.
 ## Commands
 - Run: `python server.py` (reads `META_ACCESS_TOKEN` etc. from the environment)
 - Install deps: `pip install -r requirements.txt` (or `venv/bin/pip install -r requirements.txt`)
-- Lint/test: none configured yet. CI only does a Python syntax check
-  (`python -m py_compile server.py`) until a linter/test suite is added.
+- Lint/test: none configured yet. CI (job `ci`) installs deps, runs
+  `python -m py_compile server.py` and imports `server` until a linter/test suite is added.
 
 ## Architecture
 - `server.py`: all tools, grouped by Graph API resource (campaigns, ad sets,
@@ -32,8 +32,6 @@ streamable-http.
   through `_query_value()` — don't hand-roll JSON-encoding for nested params.
 
 ## Workflow quirks
-- No `development` branch exists; the default branch is `master`. Branch
-  per task from `master`.
 - `venv/` is checked into the working tree but is local tooling, not part of
   the shipped app (see `.gitignore`: only `metaads-mcp.env` is excluded).
 
@@ -48,3 +46,29 @@ streamable-http.
   process will not start without it.
 - `META_DEFAULT_AD_ACCOUNT_ID` is optional; tools that need an ad account ID
   fall back to it via `_act()` and raise if neither is set.
+
+## Git workflow
+
+```
+feat/* ─┐
+fix/*  ─┴─► development ──(release PR)──► main
+                            hotfix/* ───► main
+```
+
+- `main` holds released code; `development` is the integration branch and the default branch.
+  Both are protected: no deletion, no force push, no direct commits. Changes land only through
+  PRs with green CI.
+- New work: branch from `development` as `feat/<topic>` or `fix/<topic>` and open the PR against
+  `development`. This also applies to Claude Code worktrees and cloud sessions: never use
+  `claude/*` or other prefixes, and never target `main` from a feature branch.
+- Urgent production fix: branch from `main` as `hotfix/<topic>` and open the PR against `main`.
+  CI merges `main` back into `development` afterwards.
+- Release: PR from `development` to `main`, merged with a merge commit (no squash or rebase).
+- Head branches are deleted automatically after the merge.
+- CI (`.github/workflows/ci.yml`, job `ci`) runs lint, tests and build on every push to every
+  branch and on every PR. It must pass before merging.
+- Versioning is automatic (`.github/workflows/version.yml`), `X.Y.Z` starting at `1.0.0`:
+  a merge into `development` bumps Z; `development` → `main` bumps Y and resets Z; `hotfix/*` →
+  `main` bumps Z. Every bump on `main` is tagged `vX.Y.Z`. X is only bumped by hand, in a PR that
+  edits the files listed in `.github/version-files`. Never change the version otherwise, and leave
+  `version-bot` commits alone.
