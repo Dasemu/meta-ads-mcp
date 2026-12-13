@@ -56,18 +56,77 @@ def _normalize_path(path: str) -> str:
     return path if path.startswith("/") else f"/{path}"
 
 
+# Graph API error codes -> (kind, retryable, hint). The hint tells the client (usually an
+# agent) whether to retry or to ask a person to fix something.
+def _explain_error(err: dict) -> tuple[str, bool, str] | None:
+    code = err.get("code")
+    sub = err.get("error_subcode")
+    if code == 190 and sub == 460:
+        return ("TOKEN_INVALIDATED", False,
+                "Meta invalidated the token's session (password change or security check). Generate a new "
+                "token; a Business Manager system-user token avoids this.")
+    if code == 190 and sub == 463:
+        return ("TOKEN_EXPIRED", False, "The token has expired. Generate a new one (system-user tokens do not expire).")
+    if code == 190:
+        return ("TOKEN_INVALID", False, "Invalid or revoked token. Check META_ACCESS_TOKEN.")
+    if code in (10, 200) or (isinstance(code, int) and 200 <= code < 300):
+        return ("PERMISSION_DENIED", False, "The token lacks a permission or ad-account role for this call.")
+    if code in (4, 17, 32, 613, 80000, 80003, 80004, 80014):
+        return ("RATE_LIMIT", True, "Rate limit reached. Wait a few minutes before retrying; do not retry in a loop.")
+    if code == 2446079 or (code == 100 and sub == 1487390):
+        return ("BUDGET_OR_SPEND_LIMIT", False, "The account spend limit or budget rules block this change.")
+    if code in (1, 2) or err.get("is_transient"):
+        return ("TRANSIENT", True, "Temporary Meta error. Check whether the change was applied before retrying once.")
+    if code == 100:
+        return ("INVALID_PARAMETER", False, "Invalid parameter or ID for this account/API version.")
+    return None
+
+
+class GraphApiError(RuntimeError):
+    def __init__(self, method: str, path: str, status: int, err):
+        self.status = status
+        self.error = err if isinstance(err, dict) else {"message": str(err)}
+        explained = _explain_error(self.error) if isinstance(err, dict) else None
+        self.kind, self.retryable = (explained[0], explained[1]) if explained else ("UNKNOWN", False)
+        message = f"{method} {path} -> {status}: {err}"
+        if explained:
+            message += f"\n{explained[0]} (retryable={str(explained[1]).lower()}): {explained[2]}"
+        super().__init__(message)
+
+
 def _request(method: str, path: str, params: dict | None = None, **kwargs) -> httpx.Response:
     params = {k: _query_value(v) for k, v in (params or {}).items() if v is not None}
     params["access_token"] = META_ACCESS_TOKEN
-    with httpx.Client(timeout=60.0) as c:
+    with httpx.Client(timeout=kwargs.pop("timeout", 60.0)) as c:
         r = c.request(method, f"{GRAPH_HOST}{path}", params=params, **kwargs)
         if r.status_code >= 400:
             try:
                 detail = r.json().get("error", r.text)
             except ValueError:
                 detail = r.text
-            raise RuntimeError(f"{method} {path} -> {r.status_code}: {detail}")
+            raise GraphApiError(method, path, r.status_code, detail)
         return r
+
+
+_MAX_DOWNLOAD_BYTES = int(float(os.environ.get("MAX_MEDIA_DOWNLOAD_MB", "100")) * 1024 * 1024)
+
+
+def _download(url: str) -> tuple[bytes, str]:
+    """Fetch a public http(s) file for re-upload to Meta. Returns (bytes, filename)."""
+    if not re.match(r"^https?://", url, re.I):
+        raise ValueError("url must be an http(s) URL")
+    with httpx.Client(timeout=120.0, follow_redirects=True) as c:
+        with c.stream("GET", url) as r:
+            if r.status_code >= 400:
+                raise RuntimeError(f"Download failed: HTTP {r.status_code} for {url.split('?')[0]}")
+            chunks, size = [], 0
+            for chunk in r.iter_bytes():
+                size += len(chunk)
+                if size > _MAX_DOWNLOAD_BYTES:
+                    raise ValueError(f"File at url exceeds MAX_MEDIA_DOWNLOAD_MB ({_MAX_DOWNLOAD_BYTES} bytes)")
+                chunks.append(chunk)
+    name = os.path.basename(httpx.URL(url).path) or "upload"
+    return b"".join(chunks), name
 
 
 def _paged(path: str, params: dict, limit: int) -> list[dict]:
@@ -699,25 +758,51 @@ def delete_ad_creative(creative_id: str) -> str:
 
 
 @mcp.tool()
-def upload_ad_image(base64_content: str, filename: str, ad_account_id: str | None = None) -> dict:
+def upload_ad_image(filename: str | None = None, base64_content: str | None = None,
+                    image_url: str | None = None, ad_account_id: str | None = None) -> dict:
     """Upload an image for use in ad creatives. Returns the image hash (and other
-    metadata) to pass as image_hash to create_ad_creative."""
-    content = base64.b64decode(base64_content)
+    metadata) to pass as image_hash to create_ad_creative.
+
+    Pass image_url (a public http(s) URL, e.g. a signed URL from an image
+    generator; the server downloads it) instead of base64_content whenever
+    possible: base64 has to travel through the client's context."""
+    if bool(base64_content) == bool(image_url):
+        raise ValueError("Pass exactly one of base64_content or image_url")
+    if image_url:
+        content, url_name = _download(image_url)
+        filename = filename or url_name
+    else:
+        content = base64.b64decode(base64_content)
+    if not filename:
+        raise ValueError("filename is required with base64_content")
     files = {filename: (filename, content)}
     return _request("POST", f"/{_act(ad_account_id)}/adimages", files=files).json()
 
 
 @mcp.tool()
-def upload_ad_video(base64_content: str, filename: str, ad_account_id: str | None = None,
-                     title: str | None = None) -> dict:
+def upload_ad_video(filename: str | None = None, base64_content: str | None = None,
+                    file_url: str | None = None, ad_account_id: str | None = None,
+                    title: str | None = None) -> dict:
     """Upload a video for use in ad creatives. Returns the video id to pass as
-    video_id to create_ad_creative. Intended for small/medium video files (this
-    does a single-request upload, not Meta's chunked resumable upload)."""
-    content = base64.b64decode(base64_content)
-    files = {"source": (filename, content)}
+    video_id to create_ad_creative.
+
+    Prefer file_url (a public http(s) URL): Meta downloads the file itself, so
+    there is no size problem and nothing goes through the client's context.
+    base64_content does a single-request upload, for small files only. Meta
+    processes the video asynchronously: check graph_get(<video_id>,
+    fields=status) before using it in an ad."""
+    if bool(base64_content) == bool(file_url):
+        raise ValueError("Pass exactly one of base64_content or file_url")
     data = {}
     if title is not None:
         data["title"] = title
+    if file_url:
+        data["file_url"] = file_url
+        return _request("POST", f"/{_act(ad_account_id)}/advideos", data=data, timeout=180.0).json()
+    if not filename:
+        raise ValueError("filename is required with base64_content")
+    content = base64.b64decode(base64_content)
+    files = {"source": (filename, content)}
     return _request("POST", f"/{_act(ad_account_id)}/advideos", data=data, files=files).json()
 
 

@@ -10,8 +10,9 @@ streamable-http.
 ## Commands
 - Run: `python server.py` (reads `META_ACCESS_TOKEN` etc. from the environment)
 - Install deps: `pip install -r requirements.txt` (or `venv/bin/pip install -r requirements.txt`)
-- Lint/test: none configured yet. CI (job `ci`) installs deps, runs
-  `python -m py_compile server.py` and imports `server` until a linter/test suite is added.
+- Test: `python -m unittest discover -s tests` (stdlib unittest, Graph API mocked
+  with `httpx.MockTransport`). No linter yet. CI (job `ci`) installs deps, runs
+  `python -m py_compile server.py`, imports `server` and runs the tests.
 
 ## Architecture
 - `server.py`: all tools, grouped by Graph API resource (campaigns, ad sets,

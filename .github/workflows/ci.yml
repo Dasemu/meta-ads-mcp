@@ -18,7 +18,7 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      # No linter or test suite is configured for this project: syntax check only.
+      # No linter configured: syntax check, import check and unit tests.
       - name: Syntax check
         run: python -m py_compile server.py
 
@@ -26,3 +26,6 @@ jobs:
         env:
           META_ACCESS_TOKEN: ci-dummy-token
         run: python -c "import server"
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
