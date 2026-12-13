@@ -3,7 +3,9 @@ import hashlib
 import json
 import os
 import re
+from datetime import date, datetime, timedelta
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
 import httpx
 from mcp.server.mcpserver import MCPServer
@@ -75,6 +77,11 @@ def _explain_error(err: dict) -> tuple[str, bool, str] | None:
         return ("RATE_LIMIT", True, "Rate limit reached. Wait a few minutes before retrying; do not retry in a loop.")
     if code == 2446079 or (code == 100 and sub == 1487390):
         return ("BUDGET_OR_SPEND_LIMIT", False, "The account spend limit or budget rules block this change.")
+    if code == 100 and sub in (1885650, 1885272, 2446182, 1885621):
+        return ("BUDGET_TOO_LOW", False,
+                "Budget below Meta's minimum for this object. With campaign budget (CBO) the minimum is the "
+                "account minimum daily budget times the number of active ad sets; ad set spend limits must leave "
+                "room for it. Check get_ad_account(fields=['min_daily_budget']) and the ad sets' min/max spend.")
     if code in (1, 2) or err.get("is_transient"):
         return ("TRANSIENT", True, "Temporary Meta error. Check whether the change was applied before retrying once.")
     if code == 100:
@@ -668,6 +675,7 @@ def create_ad_creative(
     degrees_of_freedom_spec: dict | None = None,
     url_tags: str | None = None,
     instagram_actor_id: str | None = None,
+    video_thumbnail_url: str | None = None,
     extra_params: dict | None = None,
 ) -> dict:
     """Create an ad creative. For the common case (link/image/video ad backed by
@@ -675,6 +683,10 @@ def create_ad_creative(
     headline/description/call_to_action_type; use upload_ad_image/
     upload_ad_video first to get image_hash/video_id. call_to_action_type is
     e.g. 'LEARN_MORE', 'SHOP_NOW', 'SIGN_UP'.
+
+    For a video ad, pass video_id; the thumbnail is image_hash, else
+    video_thumbnail_url, else Meta's preferred thumbnail of the uploaded video.
+    With call_to_action_type, link is used as the button's destination.
 
     For a carousel ad, also pass child_attachments - a list of {"link": ...,
     "name": ..., "description": ..., "image_hash" or "video_id": ...,
@@ -731,11 +743,27 @@ def create_ad_creative(
 
         story_spec: dict = {"page_id": page_id}
         if video_id is not None:
+            # Meta requires a thumbnail for video ads (image_hash or image_url) and a
+            # destination link inside the call to action; without them /adcreatives
+            # rejects the creative.
             video_data = {"video_id": video_id}
             if message is not None:
                 video_data["message"] = message
+            if headline is not None:
+                video_data["title"] = headline
+            if description is not None:
+                video_data["link_description"] = description
+            if image_hash is not None:
+                video_data["image_hash"] = image_hash
+            elif video_thumbnail_url is not None:
+                video_data["image_url"] = video_thumbnail_url
+            else:
+                video_data["image_url"] = _video_thumbnail(video_id)
             if call_to_action_type is not None:
-                video_data["call_to_action"] = {"type": call_to_action_type}
+                cta: dict = {"type": call_to_action_type}
+                if link is not None:
+                    cta["value"] = {"link": link}
+                video_data["call_to_action"] = cta
             story_spec["video_data"] = video_data
         else:
             story_spec["link_data"] = link_data
@@ -748,6 +776,17 @@ def create_ad_creative(
     payload["instagram_actor_id"] = instagram_actor_id
 
     return _request("POST", f"/{_act(ad_account_id)}/adcreatives", data=_form(_merge(payload, extra_params))).json()
+
+
+def _video_thumbnail(video_id: str) -> str:
+    """Preferred thumbnail URL of an uploaded ad video (needed by video_data)."""
+    data = _request("GET", f"/{video_id}/thumbnails", {"fields": "uri,is_preferred"}).json().get("data", [])
+    if not data:
+        raise ValueError(
+            f"Video {video_id} has no thumbnails yet (still processing?). Wait, or pass image_hash/video_thumbnail_url."
+        )
+    preferred = next((t for t in data if t.get("is_preferred")), data[0])
+    return preferred["uri"]
 
 
 @mcp.tool()
@@ -833,8 +872,12 @@ def list_ads(
 
 @mcp.tool()
 def get_ad(ad_id: str, fields: list[str] | None = None) -> dict:
-    """Get a single ad's details, including its creative id."""
-    default_fields = "id,name,adset_id,campaign_id,status,effective_status,creative,tracking_specs,conversion_domain,adlabels"
+    """Get a single ad's details, including its creative id and, when Meta
+    rejected or limited it, ad_review_feedback / issues_info with the reason."""
+    default_fields = (
+        "id,name,adset_id,campaign_id,status,effective_status,creative,tracking_specs,conversion_domain,adlabels,"
+        "ad_review_feedback,issues_info,configured_status,created_time,updated_time"
+    )
     return _request("GET", f"/{ad_id}", {"fields": ",".join(fields) if fields else default_fields}).json()
 
 
@@ -1285,11 +1328,196 @@ def get_leadgen_form(form_id: str) -> dict:
 
 
 @mcp.tool()
-def list_leads(form_id: str, limit: int = 50) -> list[dict]:
-    """Get leads submitted through a Lead Ads form. Returns personal data
+def list_leads(form_id: str | None = None, ad_id: str | None = None, since: str | None = None,
+               limit: int = 50) -> list[dict]:
+    """Get leads submitted through a Lead Ads form (form_id) or a specific ad
+    (ad_id). since (YYYY-MM-DD, or a Unix timestamp) returns only leads created
+    after it, so a daily run can fetch just the new ones. Returns personal data
     (field_data) submitted by people - handle it in line with your privacy
-    obligations. Requires the leads_retrieval permission."""
-    return _paged(f"/{form_id}/leads", {"fields": "id,created_time,field_data,ad_id,adset_id,campaign_id"}, limit)
+    obligations. Requires the leads_retrieval permission. Meta deletes leads
+    after 90 days, so export them before that."""
+    if bool(form_id) == bool(ad_id):
+        raise ValueError("Pass exactly one of form_id or ad_id")
+    params: dict = {"fields": "id,created_time,field_data,ad_id,ad_name,adset_id,campaign_id,campaign_name,form_id,platform,is_organic"}
+    if since:
+        ts = int(since) if since.isdigit() else int(datetime.fromisoformat(since).replace(tzinfo=ZoneInfo("UTC")).timestamp())
+        params["filtering"] = [{"field": "time_created", "operator": "GREATER_THAN", "value": ts}]
+    return _paged(f"/{form_id or ad_id}/leads", params, limit)
+
+
+# ---------------------------------------------------------------------------
+# Management helpers (pacing and delivery audit)
+# ---------------------------------------------------------------------------
+
+def _money(cents) -> float | None:
+    return None if cents in (None, "") else round(int(cents) / 100, 2)
+
+
+def _account_tz(act: str) -> ZoneInfo:
+    tz = _request("GET", f"/{act}", {"fields": "timezone_name"}).json().get("timezone_name") or "UTC"
+    return ZoneInfo(tz)
+
+
+@mcp.tool()
+def get_spend_pacing(weekly_cap: float | None = None, ad_account_id: str | None = None,
+                     week_start: str | None = None) -> dict:
+    """Week-to-date spend and pacing against a weekly cap, in the account's
+    currency and time zone (weeks run Monday to Sunday). weekly_cap defaults to
+    META_WEEKLY_SPEND_CAP if set. Returns spend so far (account and per
+    campaign), the sum of today's daily budgets of active campaigns/ad sets,
+    days left, a naive projection (spend so far + daily budgets x days left
+    including today), what is left under the cap and the daily amount that
+    would use it exactly. Note: Meta can overspend a daily budget by up to 25%
+    on a given day, so keep a margin. week_start (YYYY-MM-DD, a Monday) lets
+    you look at a past week."""
+    act = _act(ad_account_id)
+    cap = weekly_cap if weekly_cap is not None else (
+        float(os.environ["META_WEEKLY_SPEND_CAP"]) if os.environ.get("META_WEEKLY_SPEND_CAP") else None
+    )
+    tz = _account_tz(act)
+    today = datetime.now(tz).date()
+    monday = date.fromisoformat(week_start) if week_start else today - timedelta(days=today.weekday())
+    sunday = monday + timedelta(days=6)
+    until = min(today, sunday)
+    time_range = {"since": monday.isoformat(), "until": until.isoformat()}
+
+    account_rows = _request("GET", f"/{act}/insights", {"level": "account", "fields": "spend", "time_range": time_range}).json().get("data", [])
+    spent = round(sum(float(r.get("spend", 0)) for r in account_rows), 2)
+    by_campaign = _paged(f"/{act}/insights", {"level": "campaign", "fields": "campaign_id,campaign_name,spend", "time_range": time_range}, 200)
+    today_rows = _request("GET", f"/{act}/insights", {"level": "account", "fields": "spend", "date_preset": "today"}).json().get("data", [])
+    spent_today = round(sum(float(r.get("spend", 0)) for r in today_rows), 2) if until == today else None
+
+    campaigns = _paged(f"/{act}/campaigns", {"fields": "id,name,effective_status,daily_budget",
+                                               "effective_status": json.dumps(["ACTIVE"])}, 200)
+    active_budgets = []
+    for c in campaigns:
+        if c.get("daily_budget"):
+            active_budgets.append({"level": "campaign", "id": c["id"], "name": c["name"], "daily_budget": _money(c["daily_budget"])})
+        else:
+            for a in _paged(f"/{c['id']}/adsets", {"fields": "id,name,effective_status,daily_budget",
+                                                  "effective_status": json.dumps(["ACTIVE"])}, 200):
+                if a.get("daily_budget"):
+                    active_budgets.append({"level": "adset", "id": a["id"], "name": a["name"], "daily_budget": _money(a["daily_budget"])})
+    daily_total = round(sum(b["daily_budget"] for b in active_budgets), 2)
+
+    days_left = (sunday - today).days + 1 if today <= sunday else 0  # including today
+    out = {
+        "account": act,
+        "timezone": str(tz),
+        "week": {"since": monday.isoformat(), "until": sunday.isoformat(), "today": today.isoformat()},
+        "spent_week_to_date": spent,
+        "spent_today_so_far": spent_today,
+        "spend_by_campaign": [{"id": r.get("campaign_id"), "name": r.get("campaign_name"), "spend": float(r.get("spend", 0))} for r in by_campaign],
+        "active_daily_budgets": active_budgets,
+        "active_daily_budget_total": daily_total,
+        "days_left_including_today": days_left,
+    }
+    if days_left:
+        # Today's spend is already partly in spent_week_to_date, so count today as
+        # the part of its budget not yet spent.
+        remaining_today = max(daily_total - (spent_today or 0), 0)
+        projection = round(spent + remaining_today + daily_total * (days_left - 1), 2)
+        out["projected_week_spend"] = projection
+        out["projected_week_spend_worst_case"] = round(spent + remaining_today * 1.25 + daily_total * 1.25 * (days_left - 1), 2)
+    if cap is not None:
+        out["weekly_cap"] = cap
+        out["left_under_cap"] = round(cap - spent, 2)
+        if days_left:
+            out["daily_total_to_hit_cap"] = round(max(cap - spent, 0) / days_left, 2)
+            out["status"] = (
+                "OVER_CAP" if spent >= cap else
+                "AT_RISK_OF_OVERSPEND" if out["projected_week_spend"] > cap else
+                "UNDERSPENDING" if out["projected_week_spend"] < cap * 0.9 else
+                "ON_TRACK"
+            )
+    return out
+
+
+@mcp.tool()
+def audit_delivery(ad_account_id: str | None = None, frequency_threshold: float = 3.5,
+                   no_result_spend_threshold: float = 5.0) -> dict:
+    """Find problems that stop or waste delivery and that Meta does not report
+    as errors: active campaigns with no active ad sets, active ad sets with no
+    active ads, ad sets or ads that are ACTIVE but sit under a paused parent,
+    ads disapproved / with issues / stuck in review (with Meta's reason), 7-day
+    frequency above frequency_threshold, and active campaigns that spent more
+    than no_result_spend_threshold in 7 days without any lead or link click.
+    Returns a list of issues with the ids involved and a suggested action."""
+    act = _act(ad_account_id)
+    campaigns = _paged(f"/{act}/campaigns", {"fields": "id,name,status,effective_status,daily_budget"}, 500)
+    adsets = _paged(f"/{act}/adsets", {"fields": "id,name,campaign_id,status,effective_status,daily_budget"}, 500)
+    ads = _paged(f"/{act}/ads", {"fields": "id,name,adset_id,campaign_id,status,effective_status,ad_review_feedback,issues_info,updated_time"}, 1000)
+    issues: list[dict] = []
+
+    camp_by_id = {c["id"]: c for c in campaigns}
+    set_by_id = {a["id"]: a for a in adsets}
+    active_sets_by_campaign: dict = {}
+    active_ads_by_set: dict = {}
+    for a in adsets:
+        if a.get("effective_status") == "ACTIVE":
+            active_sets_by_campaign.setdefault(a["campaign_id"], []).append(a["id"])
+    for ad in ads:
+        if ad.get("effective_status") == "ACTIVE":
+            active_ads_by_set.setdefault(ad["adset_id"], []).append(ad["id"])
+
+    for c in campaigns:
+        if c.get("status") == "ACTIVE" and not active_sets_by_campaign.get(c["id"]):
+            issues.append({"type": "CAMPAIGN_WITHOUT_ACTIVE_ADSETS", "campaign_id": c["id"], "name": c["name"],
+                           "action": "Activate an ad set or pause the campaign: it cannot deliver."})
+    for a in adsets:
+        parent = camp_by_id.get(a["campaign_id"], {})
+        if a.get("status") == "ACTIVE" and parent.get("status") == "PAUSED":
+            issues.append({"type": "ADSET_ACTIVE_UNDER_PAUSED_CAMPAIGN", "adset_id": a["id"], "name": a["name"],
+                           "campaign_id": a["campaign_id"], "action": "Nothing delivers until the campaign is active."})
+        if a.get("effective_status") == "ACTIVE" and not active_ads_by_set.get(a["id"]):
+            issues.append({"type": "ADSET_WITHOUT_ACTIVE_ADS", "adset_id": a["id"], "name": a["name"],
+                           "campaign_id": a["campaign_id"], "action": "Add or activate an ad, or pause the ad set."})
+    review_states = {"DISAPPROVED", "WITH_ISSUES", "PENDING_REVIEW", "IN_PROCESS", "PENDING_BILLING_INFO"}
+    now = datetime.now(ZoneInfo("UTC"))
+    for ad in ads:
+        parent_set = set_by_id.get(ad["adset_id"], {})
+        if ad.get("status") == "ACTIVE" and parent_set.get("status") == "PAUSED":
+            issues.append({"type": "AD_ACTIVE_UNDER_PAUSED_ADSET", "ad_id": ad["id"], "name": ad["name"],
+                           "adset_id": ad["adset_id"], "action": "Nothing delivers until the ad set is active."})
+        state = ad.get("effective_status")
+        if state in review_states and ad.get("status") == "ACTIVE":
+            issue = {"type": f"AD_{state}", "ad_id": ad["id"], "name": ad["name"]}
+            if ad.get("ad_review_feedback"):
+                issue["review_feedback"] = ad["ad_review_feedback"]
+            if ad.get("issues_info"):
+                issue["issues_info"] = ad["issues_info"]
+            if state in ("PENDING_REVIEW", "IN_PROCESS"):
+                try:
+                    hours = (now - datetime.fromisoformat(ad["updated_time"].replace("+0000", "+00:00"))).total_seconds() / 3600
+                except (KeyError, ValueError):
+                    hours = None
+                if hours is not None and hours < 48:
+                    continue  # normal for a recently created or edited ad
+                issue["hours_since_update"] = round(hours, 1) if hours is not None else None
+                issue["action"] = "Review has taken more than 48 h: check the ad or duplicate it."
+            else:
+                issue["action"] = "Fix what review_feedback/issues_info says and resubmit, or replace the creative."
+            issues.append(issue)
+
+    rows = _paged(f"/{act}/insights", {"level": "campaign", "date_preset": "last_7d",
+                                       "fields": "campaign_id,campaign_name,spend,frequency,actions"}, 500)
+    for r in rows:
+        cid = r.get("campaign_id")
+        if camp_by_id.get(cid, {}).get("effective_status") != "ACTIVE":
+            continue
+        freq = float(r.get("frequency") or 0)
+        if freq > frequency_threshold:
+            issues.append({"type": "HIGH_FREQUENCY_7D", "campaign_id": cid, "name": r.get("campaign_name"),
+                           "frequency": round(freq, 2), "action": "Audience fatigue: rotate the creative or widen the audience."})
+        spend = float(r.get("spend") or 0)
+        actions = {a.get("action_type"): float(a.get("value", 0)) for a in r.get("actions") or []}
+        results = actions.get("lead", 0) + actions.get("onsite_conversion.lead_grouped", 0) + actions.get("link_click", 0)
+        if spend > no_result_spend_threshold and results == 0:
+            issues.append({"type": "SPEND_WITHOUT_RESULTS_7D", "campaign_id": cid, "name": r.get("campaign_name"),
+                           "spend": spend, "action": "No leads or link clicks in 7 days: pause or rework it."})
+
+    return {"account": act, "checked": {"campaigns": len(campaigns), "adsets": len(adsets), "ads": len(ads)},
+            "issue_count": len(issues), "issues": issues}
 
 
 # ---------------------------------------------------------------------------

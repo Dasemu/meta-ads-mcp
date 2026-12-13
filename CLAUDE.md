@@ -24,7 +24,7 @@ streamable-http.
 - See `docs/deployment.md` for how this process is run in production.
 
 ## Conventions
-- Keep all 55 tools in `server.py` grouped by resource with `# ---` section
+- Keep all 57 tools in `server.py` grouped by resource with `# ---` section
   banners, matching the existing style — do not split into multiple modules
   without a stated reason.
 - Tool docstrings are the only user-facing documentation (shown to the MCP
